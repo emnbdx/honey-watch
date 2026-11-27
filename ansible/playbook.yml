@@ -1,0 +1,503 @@
+---
+# Honey Watch sensor on a Raspberry Pi (Raspberry Pi OS / Debian / Ubuntu, 64-bit).
+#
+#   cp inventory.example.ini inventory.ini      # the Pi's address, the server, the sensor key
+#   ansible-playbook -i inventory.ini playbook.yml
+#
+# The Pi only runs the honeypot. What it catches goes to a Honey Watch server
+# (honeywatch_url), under the account that created the sensor key (sensor_key).
+#
+# Play 1 builds the Glutton image on THIS machine (the Pi is too small for it) and
+# exports it. Play 2 installs Docker on the Pi, ships the sensor and the image, starts it.
+# Re-running is safe: only what changed is redone.
+
+- name: Build the Glutton image locally
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tags: [image]
+  vars:
+    sensor_dir: "{{ playbook_dir }}/../sensor"
+    build_dir: "{{ playbook_dir }}/build"
+  tasks:
+    - name: Create the export directory
+      ansible.builtin.file:
+        path: "{{ build_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Look for an already exported image
+      ansible.builtin.stat:
+        path: "{{ build_dir }}/glutton.tar.gz"
+      register: exported
+
+    - name: Build Glutton for ARM64 (long the first time, cached afterwards)
+      ansible.builtin.command:
+        cmd: docker compose build glutton
+        chdir: "{{ sensor_dir }}"
+      environment:
+        DOCKER_DEFAULT_PLATFORM: linux/arm64
+        # Only there so that compose accepts the file: the build does not use them.
+        SENSOR_KEY: build
+        HONEYWATCH_HOST: build
+      when: not exported.stat.exists or (glutton_rebuild | default(false) | bool)
+      register: built
+      changed_when: true
+
+    - name: Export the image and its id
+      ansible.builtin.shell:
+        cmd: |
+          set -e
+          docker save honeywatch-glutton:latest | gzip > glutton.tar.gz
+          docker image inspect -f '{% raw %}{{.Id}}{% endraw %}' honeywatch-glutton:latest > glutton.id
+        chdir: "{{ build_dir }}"
+      when: built is changed
+      changed_when: true
+
+- name: Deploy the Honey Watch sensor
+  hosts: honeypot
+  become: true
+  gather_facts: false
+  # Settings come from the inventory. Their defaults are applied by the "Apply defaults" task
+  # below and NOT declared here: play vars would silently override the inventory.
+  vars:
+    sensor_dir: "{{ playbook_dir }}/../sensor"
+    build_dir: "{{ playbook_dir }}/build"
+    sshd_settings: |
+      # Managed by Ansible (honey-watch).
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PubkeyAuthentication yes
+      PermitRootLogin no
+      PermitEmptyPasswords no
+    # A fresh connection (no reuse of Ansible's own), used to verify the SSH settings.
+    # It honours the extra SSH options given to Ansible (ansible_ssh_common_args).
+    ssh_probe_extra: "{{ (ansible_ssh_common_args | default('')).split() }}"
+    ssh_probe:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - ControlPath=none
+      - -o
+      - ConnectTimeout=10
+      - -i
+      - "{{ ansible_ssh_private_key_file | default('~/.ssh/id_ed25519') | expanduser }}"
+
+  pre_tasks:
+    - name: Check the server and the sensor key are set
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - honeywatch_url is defined
+          - honeywatch_url is match('^https?://[^/@]+/?$')
+          - sensor_key is defined
+          - sensor_key is match('^hw_[0-9a-f]+$')
+        fail_msg: >-
+          Set honeywatch_url (https://your-server) and sensor_key (hw_..., from the "Sondes"
+          page of your account) in the inventory.
+
+    # The key is the HTTP Basic password of every report: over plain HTTP anyone on the way reads it.
+    - name: Refuse to send the key in clear
+      tags: [always]
+      ansible.builtin.assert:
+        that: honeywatch_url is match('^https://') or (allow_insecure_server | default(false) | bool)
+        fail_msg: "honeywatch_url is not https. For a test server only: -e allow_insecure_server=true"
+
+    - name: Remember the port sshd must end up on
+      tags: [always]
+      ansible.builtin.set_fact:
+        ssh_port: "{{ ansible_port | default(22) | int }}"
+
+    # A real sshd announces itself at once. Glutton, which answers on every other port,
+    # waits for the client to speak first: no banner means sshd is not there yet.
+    - name: Look for sshd on that port
+      tags: [always]
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: "{{ ssh_port }}"
+        search_regex: OpenSSH
+        timeout: 8
+      delegate_to: localhost
+      become: false
+      register: final_port_probe
+      failed_when: false
+
+    - name: Connect through the initial port for this run
+      tags: [always]
+      ansible.builtin.set_fact:
+        ansible_port: "{{ ssh_initial_port | default(22) | int }}"
+      when: final_port_probe.state is not defined
+
+    - name: Gather facts
+      tags: [always]
+      ansible.builtin.setup:
+
+    - name: Apply defaults for what the inventory does not set
+      tags: [always]
+      ansible.builtin.set_fact:
+        install_dir: "{{ install_dir | default('/opt/honey-watch') }}"
+        # ansible_port (inventory) is the port sshd must END UP on. While it still listens on
+        # ssh_initial_port (first run, or a port change), the playbook connects there and moves it.
+        ssh_initial_port: "{{ ssh_initial_port | default(22) | int }}"
+        # Interface facing the Internet: the one holding the default route.
+        glutton_interface: "{{ glutton_interface | default(ansible_facts['default_ipv4'].interface) }}"
+        # Other real services Glutton must leave alone (15 ports at most in total).
+        extra_ignore_ports: "{{ extra_ignore_ports | default([]) }}"
+        # Public IP(s) to scrub from stored payloads, e.g. ["203.0.113.7"].
+        public_addresses: "{{ public_addresses | default([]) }}"
+        system_upgrade: "{{ system_upgrade | default(true) | bool }}"
+        # Reboot by itself when an upgrade (kernel...) asks for it.
+        allow_reboot: "{{ allow_reboot | default(true) | bool }}"
+        # SSH by key only. Checked before and after, rolled back on failure.
+        harden_ssh: "{{ harden_ssh | default(true) | bool }}"
+
+    - name: Show the settings in use
+      tags: [always]
+      ansible.builtin.debug:
+        msg:
+          - "real sshd port : {{ ssh_port }} (connected through {{ ansible_port }})"
+          - "reports to     : {{ honeywatch_url }}"
+          - "interface      : {{ glutton_interface }}"
+          - "never captured : {{ ([ssh_port, 5353, 67, 68] + extra_ignore_ports) | join(', ') }}"
+
+  tasks:
+    - name: Check the target is a 64-bit ARM or x86 Linux
+      tags: [always]
+      ansible.builtin.assert:
+        that: ansible_facts['architecture'] in ['aarch64', 'x86_64']
+        fail_msg: "{{ ansible_facts['architecture'] }} is not supported: Glutton needs a 64-bit OS."
+
+    # --- System updates -------------------------------------------------------
+    - name: Upgrade every package
+      tags: [system]
+      ansible.builtin.apt:
+        upgrade: dist
+        update_cache: true
+        cache_valid_time: 3600
+        autoremove: true
+      when: system_upgrade | bool
+
+    - name: Install automatic security updates
+      tags: [system]
+      ansible.builtin.apt:
+        name: unattended-upgrades
+        state: present
+
+    - name: Enable automatic security updates
+      tags: [system]
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+        mode: "0644"
+
+    - name: Check whether the upgrade asks for a reboot
+      tags: [system]
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required
+
+    - name: Reboot
+      tags: [system]
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+      when: reboot_required.stat.exists and (allow_reboot | bool)
+
+    # --- SSH: keys only -------------------------------------------------------
+    # This machine is about to be exposed to the Internet. Passwords are switched off
+    # only after checking that a key is installed, and rolled back if key login breaks.
+    - name: Harden SSH
+      tags: [ssh]
+      when: harden_ssh | bool
+      block:
+        - name: Read the authorized keys of the login user
+          ansible.builtin.shell: cat ~{{ ansible_user | quote }}/.ssh/authorized_keys
+          register: authorized_keys
+          changed_when: false
+
+        - name: Refuse to disable passwords without an installed key
+          ansible.builtin.assert:
+            that:
+              - (authorized_keys.stdout | regex_findall('(?m)^(?:ssh-|ecdsa-|sk-)')) | length > 0
+              - ansible_password is not defined
+            fail_msg: "No SSH key in authorized_keys (or Ansible is logged in by password): passwords stay enabled."
+
+        # Glutton swallows every port it was not told about, the new SSH port included:
+        # it is stopped for the move and restarted later with the new setting.
+        - name: Stop the honeypot while sshd changes port
+          ansible.builtin.shell: |
+            test -f {{ install_dir }}/docker-compose.yml || exit 0
+            cd {{ install_dir }} && docker compose stop glutton
+          when: ansible_port | int != ssh_port | int
+          changed_when: true
+
+        - name: Check that no capture rule is left behind
+          ansible.builtin.shell: iptables -t mangle -S PREROUTING 2>/dev/null | grep -c TPROXY || true
+          register: leftover_rules
+          when: ansible_port | int != ssh_port | int
+          changed_when: false
+          failed_when: leftover_rules.stdout | int > 0
+
+        - name: Open the new SSH port next to the current one
+          ansible.builtin.copy:
+            dest: /etc/ssh/sshd_config.d/00-honeywatch.conf
+            content: "{{ sshd_settings }}Port {{ ansible_port }}\nPort {{ ssh_port }}\n"
+            mode: "0600"
+            validate: /usr/sbin/sshd -t -f %s
+          when: ansible_port | int != ssh_port | int
+
+        - name: Reload sshd on both ports (open sessions are kept)
+          ansible.builtin.service:
+            name: ssh
+            state: reloaded
+          when: ansible_port | int != ssh_port | int
+
+        - name: Check from here that a NEW key login works on the new port
+          ansible.builtin.command:
+            argv: "{{ ssh_probe + ssh_probe_extra + ['-p', ssh_port | string, '-o', 'PasswordAuthentication=no', ansible_user + '@' + ansible_host, 'true'] }}"
+          delegate_to: localhost
+          become: false
+          changed_when: false
+          when: ansible_port | int != ssh_port | int
+
+        - name: Continue through the new port
+          ansible.builtin.set_fact:
+            ansible_port: "{{ ssh_port | int }}"
+          when: ansible_port | int != ssh_port | int
+
+        - name: Drop the connection made through the old port
+          ansible.builtin.meta: reset_connection
+
+        - name: Keep only the final port, keys only
+          ansible.builtin.copy:
+            # sshd keeps the FIRST value it reads: 00- sorts before 50-cloud-init.conf.
+            dest: /etc/ssh/sshd_config.d/00-honeywatch.conf
+            content: "{{ sshd_settings }}Port {{ ssh_port }}\n"
+            mode: "0600"
+            validate: /usr/sbin/sshd -t -f %s
+          register: sshd_config
+
+        - name: Check the complete sshd configuration
+          ansible.builtin.command: /usr/sbin/sshd -t
+          changed_when: false
+
+        - name: Reload sshd (open sessions are kept)
+          ansible.builtin.service:
+            name: ssh
+            state: reloaded
+          when: sshd_config is changed
+
+        - name: Check the effective settings
+          ansible.builtin.command: /usr/sbin/sshd -T
+          register: sshd_effective
+          changed_when: false
+          failed_when: >-
+            'passwordauthentication no' not in sshd_effective.stdout or
+            'kbdinteractiveauthentication no' not in sshd_effective.stdout or
+            'permitrootlogin no' not in sshd_effective.stdout or
+            sshd_effective.stdout_lines | select('match', '^port ') | list != ['port ' + ssh_port | string]
+
+        - name: Check from here that a NEW key login still works
+          ansible.builtin.command:
+            argv: "{{ ssh_probe + ssh_probe_extra + ['-p', ssh_port | string, '-o', 'PasswordAuthentication=no', ansible_user + '@' + ansible_host, 'true'] }}"
+          delegate_to: localhost
+          become: false
+          changed_when: false
+
+        - name: Check from here that password logins are refused
+          ansible.builtin.command:
+            argv: "{{ ssh_probe + ssh_probe_extra + ['-p', ssh_port | string, '-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password,keyboard-interactive', ansible_user + '@' + ansible_host, 'true'] }}"
+          delegate_to: localhost
+          become: false
+          register: password_probe
+          changed_when: false
+          failed_when: password_probe.rc == 0 or 'Permission denied' not in password_probe.stderr
+      rescue:
+        # Back to the settings of before this run. The port Ansible is using right now is
+        # always kept, so the machine stays reachable whatever step failed.
+        - name: Roll back the SSH change
+          ansible.builtin.copy:
+            dest: /etc/ssh/sshd_config.d/00-honeywatch.conf
+            content: "# Managed by Ansible (honey-watch): rolled back.\nPort {{ ansible_port }}\n{% if ssh_initial_port | int != ansible_port | int %}Port {{ ssh_initial_port }}\n{% endif %}"
+            mode: "0600"
+
+        - name: Reload sshd with the previous settings
+          ansible.builtin.service:
+            name: ssh
+            state: reloaded
+
+        - name: Stop here
+          ansible.builtin.fail:
+            msg: >-
+              SSH hardening failed its checks and was rolled back (sshd listens on
+              {{ ansible_port }}). The honeypot may be stopped: fix the cause and run again.
+
+    # --- Docker ---------------------------------------------------------------
+    - name: Check for Docker with the compose plugin
+      tags: [docker]
+      ansible.builtin.command: docker compose version
+      register: docker_check
+      changed_when: false
+      failed_when: false
+
+    - name: Install Docker from the official repository
+      tags: [docker]
+      when: docker_check.rc != 0
+      block:
+        - name: Install prerequisites
+          ansible.builtin.apt:
+            name: [ca-certificates, curl, python3-debian]
+            update_cache: true
+
+        - name: Add Docker's repository and signing key
+          ansible.builtin.deb822_repository:
+            name: docker
+            types: deb
+            uris: "https://download.docker.com/linux/{{ ansible_facts['distribution'] | lower }}"
+            suites: "{{ ansible_facts['distribution_release'] }}"
+            components: stable
+            architectures: "{{ 'arm64' if ansible_facts['architecture'] == 'aarch64' else 'amd64' }}"
+            signed_by: "https://download.docker.com/linux/{{ ansible_facts['distribution'] | lower }}/gpg"
+
+        - name: Install Docker and the compose plugin
+          ansible.builtin.apt:
+            name: [docker-ce, docker-ce-cli, containerd.io, docker-compose-plugin]
+            update_cache: true
+
+    - name: Make sure Docker is running and starts at boot
+      tags: [docker]
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    # --- Kernel: Glutton redirects every port with iptables TPROXY -------------
+    - name: Load the TPROXY kernel module
+      tags: [docker]
+      ansible.builtin.command: modprobe xt_TPROXY
+      changed_when: false
+
+    - name: Load it at every boot
+      tags: [docker]
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/honeywatch.conf
+        content: "xt_TPROXY\n"
+        mode: "0644"
+
+    # --- Project --------------------------------------------------------------
+    - name: Create the install directory
+      tags: [deploy]
+      ansible.builtin.file:
+        path: "{{ install_dir }}"
+        state: directory
+        mode: "0755"
+
+    # Asked from the Pi itself: it also proves the Pi can reach the server.
+    - name: Check the sensor key with the server
+      tags: [deploy]
+      ansible.builtin.uri:
+        url: "{{ honeywatch_url | regex_replace('/+$', '') }}/api/sensor/hello"
+        method: POST
+        headers:
+          Authorization: "Bearer {{ sensor_key }}"
+      register: hello
+      failed_when: false
+      no_log: true
+
+    - name: Stop on a key the server does not know
+      tags: [deploy]
+      ansible.builtin.assert:
+        that: hello.status == 200
+        fail_msg: >-
+          {{ honeywatch_url }} answered {{ hello.status }} to the sensor key
+          ({{ 'unknown key: create a sensor on the "Sondes" page and copy its key' if hello.status == 401
+              else hello.msg | default('no answer') }}).
+
+    - name: Copy the sensor
+      tags: [deploy]
+      ansible.builtin.copy:
+        src: "{{ sensor_dir }}/{{ item }}"
+        dest: "{{ install_dir }}/"
+        mode: preserve
+      loop: [docker-compose.yml, glutton]
+
+    - name: Write the configuration
+      tags: [deploy]
+      ansible.builtin.template:
+        src: env.j2
+        dest: "{{ install_dir }}/.env"
+        mode: "0600"
+      no_log: true
+
+    # --- Glutton image: built in play 1, loaded only when it differs ----------
+    - name: Read the id of the image built locally
+      tags: [deploy]
+      ansible.builtin.set_fact:
+        wanted_image: "{{ lookup('ansible.builtin.file', build_dir + '/glutton.id') }}"
+
+    - name: Read the id of the image on the target
+      tags: [deploy]
+      ansible.builtin.command: docker image inspect -f '{% raw %}{{.Id}}{% endraw %}' honeywatch-glutton:latest
+      register: current_image
+      changed_when: false
+      failed_when: false
+
+    - name: Ship and load the Glutton image
+      tags: [deploy]
+      when: current_image.stdout | trim != wanted_image | trim
+      block:
+        - name: Copy the image (a few hundred MB, be patient)
+          ansible.builtin.copy:
+            src: "{{ build_dir }}/glutton.tar.gz"
+            dest: /tmp/honeywatch-glutton.tar.gz
+            mode: "0600"
+
+        - name: Load the image
+          ansible.builtin.command: docker load -i /tmp/honeywatch-glutton.tar.gz
+          changed_when: true
+
+        - name: Remove the archive
+          ansible.builtin.file:
+            path: /tmp/honeywatch-glutton.tar.gz
+            state: absent
+
+    # --- Start ----------------------------------------------------------------
+    - name: Check that sshd really listens on the port Glutton will leave alone
+      tags: [deploy]
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ ssh_port }}"
+        search_regex: OpenSSH
+        timeout: 5
+        msg: "No sshd on port {{ ssh_port }}: refusing to start a catch-all honeypot that could cut SSH."
+
+    # --remove-orphans: a Pi installed before the server existed still runs its own api and
+    # web containers. They go; their volume (the attacks stored on the Pi) is left in place.
+    - name: Start the honeypot (it restarts by itself after a reboot)
+      tags: [deploy]
+      ansible.builtin.command:
+        cmd: docker compose up -d --no-build --remove-orphans
+        chdir: "{{ install_dir }}"
+      register: up
+      changed_when: "'Started' in up.stderr or 'Recreated' in up.stderr or 'Created' in up.stderr or 'Removed' in up.stderr"
+
+    - name: Check that Glutton stays up
+      tags: [deploy]
+      ansible.builtin.command:
+        cmd: docker compose ps --status running --services
+        chdir: "{{ install_dir }}"
+      register: running
+      changed_when: false
+      retries: 5
+      delay: 4
+      until: "'glutton' in running.stdout_lines"
+
+    - name: Done
+      tags: [deploy]
+      ansible.builtin.debug:
+        msg: >-
+          Sensor "{{ hello.json.sensor | default('?') }}" reports to {{ honeywatch_url }}: the attacks show up there.
+          Glutton listens on {{ glutton_interface }}; the real sshd is on port {{ ssh_port }}.
+          Forward ports from your router (or DMZ) to {{ ansible_facts['default_ipv4'].address }} to receive attacks.

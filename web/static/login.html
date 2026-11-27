@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Honey Watch · Connexion</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="pages.css">
+</head>
+<body class="page">
+  <main class="narrow">
+    <a class="brand" href="/">
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <path d="M16 2 28 9v14l-12 7-12-7V9z" fill="#ffb627"/>
+        <path d="M16 8.5 22.5 12v8L16 23.5 9.5 20v-8z" fill="#1a1530"/>
+        <path d="M16 12.5 19 14.2v3.6L16 19.5l-3-1.7v-3.6z" fill="#ffb627"/>
+      </svg>
+      <span>Honey Watch</span>
+    </a>
+    <p class="lead">Un honeypot chez toi, et chaque attaque devient un zombie qui sort de la mer.
+      <a href="/?demo">Voir la démo</a></p>
+
+    <form id="auth" class="card">
+      <h1 id="title">Connexion</h1>
+      <label>Adresse e-mail
+        <input id="email" type="email" autocomplete="email" required maxlength="254">
+      </label>
+      <label>Mot de passe
+        <input id="password" type="password" autocomplete="current-password" required minlength="1" maxlength="200">
+      </label>
+      <p id="hint" class="hint" hidden>10 caractères au minimum. Il n’y a pas de récupération par e-mail : garde-le dans un gestionnaire de mots de passe.</p>
+      <p id="error" class="error" role="alert" hidden></p>
+      <button id="submit" type="submit" class="primary">Se connecter</button>
+      <p id="switch-line" class="hint"><span id="switch-text">Pas encore de compte ?</span>
+        <button id="switch" type="button" class="link">Créer un compte</button></p>
+    </form>
+  </main>
+  <script type="module" src="login.js"></script>
+</body>
+</html>

@@ -1,0 +1,37 @@
+# Honey Watch server: api (accounts, sensors, events in SQLite) + web (site, dashboard, TLS).
+# Sensors run elsewhere (sensor/docker-compose.yml) and post here with their key.
+#
+#   cp .env.example .env && docker compose up -d --build
+
+services:
+  api:
+    build: ./api
+    restart: unless-stopped
+    environment:
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+      ALLOW_SIGNUP: ${ALLOW_SIGNUP:-true}
+    volumes:
+      - api-data:/data
+    # No published port: everything goes through `web`.
+    mem_limit: 512m
+    logging:
+      options: {max-size: "10m", max-file: "3"}
+
+  web:
+    build: ./web
+    restart: unless-stopped
+    depends_on: [api]
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+      - "${HTTPS_PORT:-8443}:443"
+    volumes:
+      - caddy-data:/data
+    mem_limit: 128m
+    logging:
+      options: {max-size: "10m", max-file: "3"}
+
+volumes:
+  api-data:
+  caddy-data:

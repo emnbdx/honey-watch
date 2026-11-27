@@ -1,0 +1,35 @@
+# Honey Watch sensor: Glutton (catch-all honeypot) on this machine, reporting to a Honey Watch
+# server with the key of a sensor created there (page "Sondes").
+#
+#   cp .env.example .env && docker compose up -d
+#
+# Linux only: it needs iptables TPROXY on a real interface.
+
+services:
+  # Glutton answers on every TCP and UDP port of the host: it shares the host network and
+  # installs iptables TPROXY rules, hence the two capabilities. Everything else is dropped.
+  glutton:
+    image: ${GLUTTON_IMAGE:-honeywatch-glutton:latest}
+    build: ./glutton
+    restart: unless-stopped
+    network_mode: host
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      GLUTTON_INTERFACE: ${GLUTTON_INTERFACE:-eth0}
+      HOST_SSH_PORT: ${HOST_SSH_PORT:-22}
+      GLUTTON_ADDRESSES: ${GLUTTON_ADDRESSES:-}
+      GLUTTON_IGNORE_PORTS: ${GLUTTON_IGNORE_PORTS:-5353,67,68}
+      # The key travels as the HTTP Basic password: keep HONEYWATCH_SCHEME on https.
+      COLLECTOR_URL: ${HONEYWATCH_SCHEME:-https}://honeywatch:${SENSOR_KEY:?set SENSOR_KEY in .env}@${HONEYWATCH_HOST:?set HONEYWATCH_HOST in .env}/api/ingest/glutton
+    volumes:
+      - glutton-var:/var/lib/glutton
+    tmpfs: [/tmp]
+    mem_limit: 384m
+    pids_limit: 300
+    logging:
+      options: {max-size: "10m", max-file: "3"}
+
+volumes:
+  glutton-var:

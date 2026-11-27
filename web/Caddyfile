@@ -1,0 +1,24 @@
+# SITE_ADDRESS is a domain name in production (Caddy then gets and renews the certificate
+# by itself), or :80 for plain HTTP on a development machine.
+{$SITE_ADDRESS::80} {
+	encode zstd gzip
+
+	header {
+		Content-Security-Policy "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
+	}
+
+	handle /api/* {
+		reverse_proxy api:8000 {
+			# Live events (SSE) must leave as they come.
+			flush_interval -1
+		}
+	}
+
+	handle {
+		root * /srv
+		file_server
+	}
+}
